@@ -1,0 +1,8 @@
+[Unit]
+Description=MilBack: back up what's due
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/milback-cli --auto
+Nice=10
+IOSchedulingClass=idle

@@ -12,7 +12,9 @@ from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
                              QTableWidgetItem, QTextEdit, QTimeEdit, QVBoxLayout,
                              QWidget)
 
+import auto
 import profiles as profile_store
+import simple
 from engine import (MODE_INCREMENTAL, MODE_MIRROR, MODE_OVERWRITE, VERSION_KEEP,
                     VERSION_NONE, VERSION_SNAPSHOT, BackupWorker, human)
 from runlog import load_status
@@ -298,6 +300,14 @@ class MilBackWindow(QMainWindow):
                 QSystemTrayIcon.MessageIcon.Information, 2000)
             return
         self.save_current_profile(quiet=True)
+        if auto.timer_exists():
+            # The timer starts the backups, so nothing has to stay behind. Also
+            # when no profile is selected, which is when nothing was saved above.
+            self._write_profiles()
+            self.tray_icon.hide()
+            event.accept()
+            QApplication.quit()
+            return
         event.ignore()
         self.hide()
         self.tray_icon.showMessage(
@@ -383,13 +393,17 @@ class MilBackWindow(QMainWindow):
         self.refresh_last_run()
 
     def collect_settings(self):
+        # What this window doesn't show has to survive it.
+        before = self.profiles.get(self.current_profile_name) or {}
+        known = {(j["src"], j["dst"]): j for j in before.get("jobs", [])}
         jobs = []
         for row in range(self.job_table.rowCount()):
             src = self.job_table.item(row, 0)
             dst = self.job_table.item(row, 1)
             if src and dst and src.text() and dst.text():
-                jobs.append({"src": src.text(), "dst": dst.text()})
-        return {
+                jobs.append(known.get((src.text(), dst.text()))
+                            or {"src": src.text(), "dst": dst.text()})
+        return before | {
             "jobs": jobs,
             "mode": self.backup_mode_combo.currentText(),
             "workers": self.workers_spin.value(),
@@ -418,6 +432,8 @@ class MilBackWindow(QMainWindow):
     def _write_profiles(self):
         try:
             profile_store.save(self.profiles)
+            auto.set_timer(any(p.get("sched_type", "Manual") != "Manual" and p.get("jobs")
+                               for p in self.profiles.values()))
             return True
         except OSError as e:
             QMessageBox.critical(self, "Could not save profiles", str(e))
@@ -520,7 +536,11 @@ class MilBackWindow(QMainWindow):
                     "\n\nContinue?") != QMessageBox.StandardButton.Yes:
                 return
 
-        settings = profile_store.to_settings(data)
+        self.lock = auto.lock()
+        if self.lock is None:
+            self.append_log("Another backup is running now.")
+            return
+        settings = profile_store.to_settings(profile_store.resolve(data))
         settings["dry_run"] = dry_run
 
         self.total_bytes = 0.0
@@ -606,6 +626,7 @@ class MilBackWindow(QMainWindow):
             f"{human(self.bytes_copied / elapsed)}/s  |  {percent}%")
 
     def on_complete(self, found, copied, in_use):
+        self.lock.close()
         self.start_btn.setEnabled(True)
         self.dry_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
@@ -616,13 +637,13 @@ class MilBackWindow(QMainWindow):
             self.append_log(f"{in_use:,} file(s) were in use and were skipped.")
 
     def check_schedule(self):
-        if self.worker and self.worker.isRunning():
+        if (self.worker and self.worker.isRunning()) or auto.timer_is_on():
             return
         status = load_status()
         for name, data in self.profiles.items():
-            record = status.get(name) or {}
-            last = 0 if record.get("dry_run") else record.get("finished", 0)
-            if profile_store.is_due(data, last):
+            # A disk that isn't connected now gets its turn when it is.
+            if profile_store.is_due(data, profile_store.last_done(status.get(name))) \
+                    and profile_store.reachable(profile_store.resolve(data)):
                 self.append_log(f"Scheduled run starting: '{name}'")
                 self.start_backup(dry_run=False, profile_name=name)
                 return
@@ -630,9 +651,25 @@ class MilBackWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
-    app.setQuitOnLastWindowClosed(False)
-    window = MilBackWindow()
-    if "--tray" not in sys.argv:
+    app.setApplicationName("MilBack")
+    app.setDesktopFileName("milback")
+    windows = []
+
+    def advanced():
+        app.setQuitOnLastWindowClosed(False)
+        window = MilBackWindow()
+        windows.append(window)
+        if "--tray" not in sys.argv:
+            window.show()
+
+    # Someone who set up backups in an older MilBack finds them where they were.
+    known = profile_store.load()
+    if "--tray" in sys.argv or "--advanced" in sys.argv or (known and simple.NAME not in known):
+        advanced()
+    else:
+        window = simple.SimpleWindow()
+        window.advanced.connect(lambda: (window.close(), advanced()) if window.worker is None else None)
+        windows.append(window)
         window.show()
     return app.exec()
 

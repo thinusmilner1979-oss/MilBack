@@ -1,6 +1,9 @@
 import json
 import os
+import socket
 from datetime import datetime, timedelta
+
+import places
 
 CONFIG_DIR = os.path.join(
     os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "milback")
@@ -25,6 +28,7 @@ DEFAULTS = {
     "sched_day": "Monday",
     "sched_time": "00:00",
     "catch_up": True,
+    "exclude": [],
 }
 
 
@@ -73,7 +77,53 @@ def to_settings(profile):
         "trust_index": profile.get("trust_index", False),
         "max_delete_ratio": profile.get("max_delete_ratio", 0.20),
         "allow_large_deletes": profile.get("allow_large_deletes", False),
+        "exclude": profile.get("exclude", []),
     }
+
+
+def last_done(record):
+    """When this profile last ran the way it should. A run that found its disk
+    missing doesn't count, or the backup would be skipped until the next day."""
+    if not record or record.get("dry_run"):
+        return 0
+    if "completed" in record:
+        return record.get("last_completed", 0)
+    return record.get("finished", 0)      # written by MilBack 1.1 or older
+
+
+def disk_folder(disk, found=None):
+    """The folder for this PC on a disk that's known by its number, or an empty
+    text if that disk isn't connected."""
+    if disk.get("folder"):
+        return disk["folder"] if os.path.isdir(disk["folder"]) else ""
+    for d in places.disks() if found is None else found:
+        if disk.get("uuid") and d["uuid"] == disk["uuid"]:
+            folder = places.open_disk(d)
+            return os.path.join(folder, "MilBack", socket.gethostname()) if folder else ""
+    return ""
+
+
+def resolve(profile):
+    """The same disk can appear at another place each time. The profile of the
+    first screen knows its disk by number, so its jobs are pointed there."""
+    disk = (profile.get("simple") or {}).get("disk")
+    if not disk:
+        return profile
+    folder = disk_folder(disk)
+    if folder:
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError:
+            folder = ""
+    # Without its disk, not even a folder with the same name will do.
+    return dict(profile, jobs=[dict(j, dst=folder or "/nonexistent") for j in profile["jobs"]])
+
+
+def reachable(profile):
+    """Whether all of the folders are there, so that a run makes sense now."""
+    jobs = profile.get("jobs", [])
+    return bool(jobs) and all(
+        os.path.isdir(j["src"]) and os.path.isdir(j["dst"]) for j in jobs)
 
 
 def due_since(profile, now=None):

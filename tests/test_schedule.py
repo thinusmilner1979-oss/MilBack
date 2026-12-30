@@ -139,7 +139,7 @@ class TestVersion(unittest.TestCase):
     def test_nothing_hardcodes_a_version(self):
         # The window title carried its own copy and drifted from the released
         # .deb. Everything reads version.py now, so keep it that way.
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        root = os.path.dirname(os.path.abspath(version.__file__))
         pattern = re.compile(r"v?\d+\.\d+\.\d+")
         for name in ("main.py", "cli.py", "milback_doctor.py", "engine.py"):
             text = open(os.path.join(root, name), encoding="utf-8").read()

@@ -60,6 +60,14 @@ class RunLog:
 
 def _record_status(profile, summary):
     data = load_status()
+    # When it last went well survives a run that didn't, and a dry run.
+    previous = data.get(profile) or {}
+    if summary.get("completed"):
+        summary["last_completed"] = summary["finished"]
+    elif "completed" in previous:
+        summary["last_completed"] = previous.get("last_completed", 0)
+    elif previous and not previous.get("dry_run"):
+        summary["last_completed"] = previous.get("finished", 0)
     data[profile] = summary
     tmp = STATUS_FILE + ".tmp"
     try:

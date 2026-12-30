@@ -30,6 +30,8 @@ def tree(root):
     out = {}
     for base, _, files in os.walk(root):
         for f in files:
+            if f == ".milback.json":
+                continue
             p = os.path.join(base, f)
             out[os.path.relpath(p, root)] = os.path.getsize(p)
     return out

@@ -1,0 +1,9 @@
+[Unit]
+Description=MilBack: look whether a backup is due and its disk is connected
+
+[Timer]
+OnStartupSec=3min
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target

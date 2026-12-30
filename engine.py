@@ -1,5 +1,7 @@
 import errno
+import fnmatch
 import hashlib
+import json
 import os
 import queue
 import shutil
@@ -11,6 +13,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from index import StateIndex, job_key
 from runlog import RunLog
+import places
 
 # Retrying these just burns the retry budget: the read will never succeed.
 NON_RETRYABLE = (errno.EACCES, errno.EPERM, errno.EIO, errno.ENOENT, errno.EISDIR)
@@ -26,6 +29,30 @@ MODE_OVERWRITE = "Full Overwrite"
 VERSION_NONE = "Overwrite in place"
 VERSION_KEEP = "Keep previous versions"
 VERSION_SNAPSHOT = "Hardlink snapshots"
+
+
+def target_roots(jobs):
+    """Where each job's copy goes: a folder with the source's name.
+
+    Two sources can have the same name (/one/Photos and /two/Photos). Sharing a
+    folder would mix them up, and a mirror would delete one of the two. The
+    first keeps the plain name, so existing backups stay where they are; the
+    next ones get the name of the folder that they're in added to it. A job can
+    also say what its folder is called."""
+    taken, out = set(), []
+    for job in jobs:
+        src = os.path.abspath(job["src"].rstrip(os.sep) or os.sep)
+        base = os.path.abspath(job["dst"])
+        name = job.get("name") or os.path.basename(src) or "root"
+        parent = os.path.basename(os.path.dirname(src)) or "root"
+        choice, n = os.path.join(base, name), 2
+        while choice in taken:
+            label = parent if n == 2 else f"{parent} {n - 1}"
+            choice = os.path.join(base, f"{name} ({label})")
+            n += 1
+        taken.add(choice)
+        out.append(choice)
+    return out
 
 
 def human(n):
@@ -112,6 +139,7 @@ class BackupWorker(QThread):
         self.max_delete_ratio = float(s.get("max_delete_ratio", 0.20))
         self.allow_large_deletes = s.get("allow_large_deletes", False)
         self.buffer_size = int(s.get("buffer_size", 1024 * 1024))
+        self.exclude = list(s.get("exclude", []))
 
         self.is_running = True
         self.c = _Counters()
@@ -131,6 +159,9 @@ class BackupWorker(QThread):
         self._scan_seconds = 0.0
         self._no_utime = False
         self._no_fsync = False
+        self._roots = []
+        self._growth = 0
+        self._unreachable = False
         self.reasons = {}
         self.reason_bytes = {}
 
@@ -177,11 +208,12 @@ class BackupWorker(QThread):
             self._finish(started)
             return
 
+        self._roots = target_roots(self.jobs)
         plans = []
-        for job in self.jobs:
+        for job, root in zip(self.jobs, self._roots):
             if not self.is_running:
                 break
-            plan = self._scan_job(job)
+            plan = self._scan_job(job, root)
             if plan:
                 plans.append(plan)
 
@@ -191,6 +223,11 @@ class BackupWorker(QThread):
                   f"{self.c.entries_seen:,} files examined, "
                   f"{self.c.files_found:,} to copy ({human(self.c.bytes_found)}) ---")
         self.scan_finished.emit(self.c.files_found, self.c.bytes_found)
+
+        if self.is_running and self._plan and not self.dry_run and not self._has_room():
+            self._plan = []
+            plans = []
+            self._unreachable = True
 
         if self.is_running and self._plan:
             pool = ThreadPoolExecutor(max_workers=self.workers)
@@ -216,7 +253,44 @@ class BackupWorker(QThread):
             self._index.commit()
             self._index_writes = []
 
+        if plans and not self.dry_run:
+            self._write_manifests()
+
         self._finish(started)
+
+    def _has_room(self):
+        """Checked before the first copy: a disk that fills up halfway leaves a
+        backup that looks finished and isn't."""
+        for base in {os.path.abspath(j["dst"]) for j in self.jobs if os.path.isdir(j["dst"])}:
+            device = os.stat(base).st_dev
+            need = sum(t["growth"] for t in self._plan if t["device"] == device)
+            free = shutil.disk_usage(base).free
+            if need > free:
+                self._fail(f"NOT ENOUGH ROOM: this needs {human(need)}, and there is "
+                           f"{human(free)} free on {base}. Nothing was copied.",
+                           self.scan_errors)
+                return False
+        return True
+
+    def _write_manifests(self):
+        """Leaves a note next to the backup of where everything came from, so
+        that it can be put back on another PC, or after a new installation."""
+        for base in {os.path.abspath(j["dst"]) for j in self.jobs if os.path.isdir(j["dst"])}:
+            entries = [{"from": places.shorten(os.path.abspath(j["src"])),
+                        "folder": os.path.relpath(root, base)}
+                       for j, root in zip(self.jobs, self._roots)
+                       if os.path.abspath(j["dst"]) == base]
+            path = os.path.join(base, places.MANIFEST)
+            try:
+                known = places.read_manifest(base)
+                kept = [e for e in known.get("folders", [])
+                        if e.get("folder") not in {x["folder"] for x in entries}]
+                with open(path + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump({"program": "MilBack", "computer": os.uname().nodename,
+                               "finished": time.time(), "folders": kept + entries}, f, indent=2)
+                os.replace(path + ".tmp", path)
+            except OSError as e:
+                self._say(f"Could not write {path}: {e.strerror}")
 
     def _finish(self, started):
         c = self.c
@@ -235,6 +309,11 @@ class BackupWorker(QThread):
             "scan_errors": len(self.scan_errors),
             "copy_errors": len(self.copy_errors),
             "stopped_early": not self.is_running,
+            "problems": (self.scan_errors + self.copy_errors)[:5],
+            # Whether this counts as "the backup of today". Not if a disk was
+            # missing or full: then it has to run again once that's solved.
+            "completed": self.is_running and not self._unreachable and bool(self.jobs)
+                         and not self.dry_run,
         }
         for category, count in sorted(self.reasons.items(), key=lambda kv: -kv[1]):
             self._say(f"---   {count:,} files {category} "
@@ -253,19 +332,20 @@ class BackupWorker(QThread):
             self._index.close()
         self.finished.emit(c.files_found, c.files_done, c.in_use)
 
-    def _scan_job(self, job):
+    def _scan_job(self, job, target_root):
         src = os.path.abspath(job["src"].rstrip(os.sep))
         dst_base = os.path.abspath(job["dst"])
-        target_root = os.path.join(dst_base, os.path.basename(src))
         key = job_key(src, dst_base)
 
         errors_before = len(self.scan_errors)
 
         if not os.path.isdir(src):
             self._fail(f"SOURCE MISSING: {src}", self.scan_errors)
+            self._unreachable = True
             return None
         if not os.path.isdir(dst_base):
             self._fail(f"DESTINATION MISSING: {dst_base}", self.scan_errors)
+            self._unreachable = True
             return None
 
         known = self._index.load_job(key) if self.trust_index else {}
@@ -278,7 +358,8 @@ class BackupWorker(QThread):
         self._say(f"Scanning: {src}")
         seen = set()
         structure = set() if self.backup_mode == MODE_MIRROR else None
-        self._walk(src, target_root, dst_base, key, known, seen, structure)
+        self._walk(src, target_root, dst_base, key, known, seen, structure,
+                   self.exclude + list(job.get("exclude", [])), job.get("only_hidden", False))
 
         return {
             "src": src, "target_root": target_root, "key": key,
@@ -347,15 +428,28 @@ class BackupWorker(QThread):
                        f"new: {path} - {e.strerror}", self.scan_errors)
             return {}
 
-    def _walk(self, src_root, dst_root, dst_base, key, known, seen, structure):
+    def _walk(self, src_root, dst_root, dst_base, key, known, seen, structure,
+              exclude=(), only_hidden=False):
         visited = set()
         stack = [(src_root, dst_root)]
-        forbidden = [p.rstrip(os.sep) for p in (dst_base, dst_root) if p]
+        # Links to folders wait until every real folder has been done. A folder
+        # is only copied once, and it should be found under its own name.
+        links = []
+        device = os.stat(dst_base).st_dev
+        forbidden = [os.path.realpath(p).rstrip(os.sep) for p in (dst_base, dst_root) if p]
 
-        while stack and self.is_running:
-            current_src, current_dst = stack.pop()
+        while (stack or links) and self.is_running:
+            if stack:
+                current_src, current_dst = stack.pop()
+            else:
+                current_src, current_dst = links.pop(0)
+                if self._contains(current_src, src_root):
+                    # Wine has one of these: "drive Z:" is the whole disk.
+                    self._say(f"Not following a link to a folder that contains the "
+                              f"source: {current_src}")
+                    continue
 
-            here = os.path.abspath(current_src).rstrip(os.sep)
+            here = os.path.realpath(current_src).rstrip(os.sep)
             if any(here == f or here.startswith(f + os.sep) for f in forbidden):
                 self._say(f"Not descending into the destination: {current_src}")
                 continue
@@ -390,10 +484,15 @@ class BackupWorker(QThread):
                 try:
                     if entry.is_symlink() and not self.follow_links:
                         continue
+                    if exclude and self._excluded(entry, src_root, exclude):
+                        continue
+                    if only_hidden and current_src == src_root and not entry.name.startswith("."):
+                        continue
                     if structure is not None:
                         structure.add(target_path)
                     if entry.is_dir():
-                        stack.append((entry.path, target_path))
+                        (links if entry.is_symlink() else stack).append(
+                            (entry.path, target_path))
                         continue
                     if not entry.is_file():
                         continue
@@ -418,7 +517,11 @@ class BackupWorker(QThread):
                             self.reasons[category] = self.reasons.get(category, 0) + 1
                             self.reason_bytes[category] = (
                                 self.reason_bytes.get(category, 0) + st.st_size)
+                        old = dest_files.get(entry.name)
                         self._plan.append({
+                            "device": device,
+                            "growth": st.st_size - (
+                                old[0] if old and self.versioning == VERSION_NONE else 0),
                             "src": entry.path, "dst": target_path, "why": detail,
                             "size": st.st_size, "mtime": st.st_mtime, "job": key,
                         })
@@ -430,6 +533,22 @@ class BackupWorker(QThread):
                             (key, entry.path, target_path, st.st_size, st.st_mtime, None))
                 except OSError as e:
                     self._fail(f"SKIPPED: {entry.path} - {e.strerror}", self.scan_errors)
+
+    @staticmethod
+    def _contains(folder, inner):
+        outer = os.path.realpath(folder).rstrip(os.sep) + os.sep
+        return (os.path.realpath(inner).rstrip(os.sep) + os.sep).startswith(outer)
+
+    @staticmethod
+    def _excluded(entry, src_root, exclude):
+        """A pattern with a slash is a path from the source folder. One without
+        is a name, anywhere."""
+        path = os.path.relpath(entry.path, src_root)
+        for pattern in exclude:
+            if fnmatch.fnmatchcase(path if "/" in pattern else entry.name,
+                                   pattern.lstrip("/")):
+                return True
+        return False
 
     def _unchanged(self, src, st, known):
         record = known.get(src)
@@ -666,6 +785,14 @@ class BackupWorker(QThread):
         if not os.path.isdir(target_root):
             return
 
+        # Another job may keep its copy inside this folder.
+        others = [r for r in self._roots
+                  if r != target_root and r.startswith(target_root + os.sep)]
+
+        def belongs_to_another(path):
+            return any(path == r or path.startswith(r + os.sep)
+                       or r.startswith(path + os.sep) for r in others)
+
         doomed = []
         doomed_files = 0
         existing = 0
@@ -676,6 +803,8 @@ class BackupWorker(QThread):
                 if name in (VERSIONS_DIR, SNAPSHOT_DIR) or name.endswith(PART_SUFFIX):
                     continue
                 path = os.path.join(root, name)
+                if others and belongs_to_another(path):
+                    continue
                 is_file = os.path.isfile(path)
                 if is_file:
                     existing += 1

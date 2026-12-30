@@ -1,8 +1,11 @@
 [Desktop Entry]
 Name=MilBack
-Comment=Resilient System & Network Backup Engine
+GenericName=Backup
+Comment=Back up your files, and put them back
 Exec=milback
 Icon=milback
 Terminal=false
 Type=Application
 Categories=Utility;System;Archiving;
+Keywords=backup;restore;copy;
+StartupWMClass=milback

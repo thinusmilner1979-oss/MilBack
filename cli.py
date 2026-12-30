@@ -5,15 +5,16 @@ import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QCoreApplication, QEventLoop
-
+import auto
 import profiles as profile_store
-from engine import BackupWorker
 from runlog import load_status
 from version import __version__, version_string
 
 
 def run_profile(name, profile, dry_run=False, quiet=False):
+    from PyQt6.QtCore import QEventLoop
+
+    from engine import BackupWorker
     settings = profile_store.to_settings(profile)
     settings["dry_run"] = dry_run
     worker = BackupWorker(settings, name)
@@ -43,6 +44,10 @@ def main(argv=None):
                         help="report what would happen without writing anything")
     parser.add_argument("--all", action="store_true",
                         help="run every profile regardless of schedule")
+    parser.add_argument("--auto", action="store_true",
+                        help="what the timer does: run what is due and whose disk "
+                             "is connected, and tell the user on the desktop if "
+                             "something is wrong")
     parser.add_argument("--list", action="store_true",
                         help="list profiles and their last run")
     parser.add_argument("--quiet", action="store_true",
@@ -51,6 +56,10 @@ def main(argv=None):
                         version=f"%(prog)s {__version__}")
     args = parser.parse_args(argv)
 
+    if args.auto:
+        return auto.run(run_profile)
+
+    from PyQt6.QtCore import QCoreApplication
     # Kept in a local: an unreferenced QCoreApplication is collected, and the
     # event loop the worker needs then refuses to start.
     app = QCoreApplication.instance() or QCoreApplication(sys.argv[:1])
@@ -81,18 +90,20 @@ def main(argv=None):
     else:
         selected = []
         for name, profile in sorted(all_profiles.items()):
-            record = status.get(name) or {}
-            last = 0 if record.get("dry_run") else record.get("finished", 0)
-            if profile_store.is_due(profile, last):
+            if profile_store.is_due(profile, profile_store.last_done(status.get(name))):
                 selected.append((name, profile))
         if not selected and not args.quiet:
             print("Nothing is due.")
 
+    lock = auto.lock()
+    if lock is None:
+        print("Another backup is running.", file=sys.stderr)
+        return 3
     worst = 0
     for name, profile in selected:
         if not args.quiet:
             print(f"=== {name} ===", flush=True)
-        worst = max(worst, run_profile(name, profile, args.dry_run, args.quiet))
+        worst = max(worst, run_profile(name, profile_store.resolve(profile), args.dry_run, args.quiet))
     return worst
 
 
